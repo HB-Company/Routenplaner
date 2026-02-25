@@ -1,0 +1,47 @@
+body { font-family: Arial; margin: 20px; }
+.muted { color:#666; font-size:12px; }
+
+.rowWrap{ display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+.inp{
+  min-width:320px;
+  padding:10px;
+  border-radius:8px;
+  border:1px solid #d1d5db;
+}
+
+.btnRow{ display:flex; gap:10px; flex-wrap:wrap; }
+
+.progress{
+  height:16px; background:#e5e7eb; border-radius:999px; overflow:hidden;
+  border:1px solid #d1d5db; margin-top:10px;
+}
+.progress-bar{
+  height:100%; width:0%;
+  background: linear-gradient(90deg, #22c55e, #60a5fa);
+  transition: width .2s ease;
+}
+
+.tableWrap{ overflow:auto; border:1px solid #d1d5db; border-radius:12px; }
+.tbl{ width:100%; border-collapse:collapse; background:#fff; }
+.tbl th, .tbl td{ border-bottom:1px solid #eee; padding:10px; text-align:left; vertical-align:top; }
+.tbl thead th{ background:#f8fafc; position:sticky; top:0; z-index:1; }
+.tbl tbody tr{ cursor: move; }
+.slotBadge{
+  display:inline-block; padding:4px 8px; border-radius:999px; font-weight:800; font-size:12px;
+  border:1px solid #e5e7eb; background:#f3f4f6;
+}
+.slotMorning{ border-left:6px solid orange; }
+.slotAfternoon{ border-left:6px solid #60a5fa; }
+.slotNone{ border-left:6px solid #9ca3af; }
+
+.routeBox{
+  border:1px solid #d1d5db; border-radius:10px; padding:10px;
+  background:#ffffffb8; margin-top:8px;
+}
+
+.logBox{
+  height:240px; overflow:auto; border:1px solid #d1d5db; border-radius:10px;
+  padding:10px; background:#0b1220; color:#e5e7eb;
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size:12px; white-space:pre-wrap;
+}

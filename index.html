@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tourenplaner OCR</title>
+
+  <link rel="stylesheet" href="css/styles.css" />
+
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+
+  <script src="js/index.js" defer></script>
+</head>
+<body>
+
+  <h2>📦 Tourenplaner OCR</h2>
+  <p class="muted">Bismillah – im heiligen Monat Ramadan. Möge Allah uns helfen.</p>
+
+  <input type="file" id="imageInput" multiple accept="image/jpeg,image/png" />
+  <br><br>
+
+  <label>
+    <input type="checkbox" id="timeFilter">
+    Zeitfenster berücksichtigen (🌅 08–14 / 🌇 14–20)
+  </label>
+
+  <br><br>
+
+  <div class="rowWrap">
+    <input id="orsKey" placeholder="OpenRouteService API Key" class="inp">
+    <input id="startAddress" placeholder="Startadresse (optional) z.B. Depot" class="inp">
+  </div>
+
+  <br>
+
+  <div class="btnRow">
+    <button id="btnOcr" type="button">OCR Start</button>
+    <button id="btnRoute" type="button">Route berechnen</button>
+    <button id="btnReset" type="button">Reset</button>
+  </div>
+
+  <div class="progress">
+    <div id="bar" class="progress-bar"></div>
+  </div>
+
+  <p id="progressText">Bereit.</p>
+  <p id="smallHint" class="muted"></p>
+
+  <h3>Erkannte Stopps (Drag & Drop)</h3>
+
+  <div class="tableWrap">
+    <table class="tbl">
+      <thead>
+        <tr>
+          <th style="width:60px;">Slot</th>
+          <th style="width:220px;">Name</th>
+          <th>Adresse</th>
+          <th style="width:130px;">Zeitfenster</th>
+          <th style="width:320px;">Rest</th>
+        </tr>
+      </thead>
+      <tbody id="stopsBody"></tbody>
+    </table>
+  </div>
+
+  <h3>Route Ergebnis</h3>
+  <div id="routeBox" class="routeBox"></div>
+
+  <h3>Logfenster</h3>
+  <div id="logBox" class="logBox"></div>
+
+  <div class="btnRow">
+    <button id="btnCopyLog" type="button">Log kopieren</button>
+    <button id="btnClearLog" type="button">Log leeren</button>
+  </div>
+
+</body>
+</html>
