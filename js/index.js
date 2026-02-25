@@ -4,9 +4,12 @@ let orders = [];
 let workerPromise = null;
 
 // DOM
-let elInput, elBar, elProgressText, elHint, elList, elLog, elRouteBox;
+let elInput, elBar, elProgressText, elHint, elLog, elRouteBox, elStopsBody;
 let btnOcr, btnRoute, btnReset, btnCopyLog, btnClearLog, chkTime;
 let elOrsKey, elStartAddress;
+
+const LS_ORS_KEY = "tourplanner_ors_key";
+const LS_START_ADDR = "tourplanner_start_address";
 
 function logLine(msg){
   const t = new Date().toLocaleTimeString();
@@ -21,9 +24,7 @@ function setStatus(msg){
   if(elProgressText) elProgressText.textContent = msg;
   logLine(msg);
 }
-function setHint(msg){
-  if(elHint) elHint.textContent = msg || '';
-}
+function setHint(msg){ if(elHint) elHint.textContent = msg || ''; }
 function setBar(frac){
   if(!elBar) return;
   const p = Math.max(0, Math.min(1, frac));
@@ -43,7 +44,7 @@ async function getWorker(){
   workerPromise = (async () => {
     if(!window.Tesseract) throw new Error("Tesseract.js nicht geladen.");
 
-    // ✅ Wir sind in /js, daher tessdata 1 Ebene hoch: ../tessdata
+    // ✅ wir sind in /js → tessdata eine Ebene hoch
     const langBases = [
       '../tessdata',
       'https://cdn.jsdelivr.net/npm/@tesseract.js-data/deu@1.0.0/4.0.0_best_int',
@@ -72,6 +73,7 @@ async function getWorker(){
           `createWorker ${base}`
         );
 
+        // Tabellen
         await w.setParameters({
           tessedit_pageseg_mode: 6,
           preserve_interword_spaces: '1'
@@ -95,7 +97,8 @@ async function getWorker(){
   return workerPromise;
 }
 
-async function preprocessImage(file, scale=2){
+/* ---------------- IMAGE PREPROCESS ---------------- */
+async function preprocessImage(file, scale=3){ // ✅ scale 3 hilft bei Tabellen deutlich
   const url = URL.createObjectURL(file);
   const img = await new Promise((resolve, reject)=>{
     const im = new Image();
@@ -115,7 +118,8 @@ async function preprocessImage(file, scale=2){
   const imgData = ctx.getImageData(0,0,canvas.width,canvas.height);
   const d = imgData.data;
 
-  const contrast = 1.25;
+  // Graustufen + Kontrast
+  const contrast = 1.35;
   const intercept = 128 * (1 - contrast);
 
   for(let i=0;i<d.length;i+=4){
@@ -132,7 +136,7 @@ async function preprocessImage(file, scale=2){
   return await new Promise(res => canvas.toBlob(res, 'image/png', 1.0));
 }
 
-/* ---------------- PARSER ---------------- */
+/* ---------------- PARSER: Name | Adresse | Zeitfenster | Rest ---------------- */
 function normalizeSpaces(s){
   return String(s||'')
     .replace(/\u00A0/g,' ')
@@ -140,155 +144,182 @@ function normalizeSpaces(s){
     .replace(/[ \t]+/g,' ')
     .trim();
 }
-function extractGermanAddressCandidates(text){
-  const lines = String(text||'').split('\n').map(normalizeSpaces).filter(Boolean);
 
-  const candidates = [];
-  for (const line of lines) {
-    const cleaned = extractCleanAddress(line);
-    if (cleaned) candidates.push(cleaned);
-  }
-
-  // Duplikate raus
-  return [...new Set(candidates)];
-}
-
-/**
- * Extrahiert: "Straße Hausnr PLZ Ort"
- * Beispiel aus deinem Screenshot:
- * "Arne Eichstaedt Im Heegholz 13 38176 Wendeburg B 54 CR..."
- * -> "Im Heegholz 13 38176 Wendeburg"
- */
-function extractCleanAddress(line){
-  const s = normalizeSpaces(line);
-
-  const zipMatch = s.match(/\b\d{5}\b/);
-  if (!zipMatch) return null;
-
-  const zip = zipMatch[0];
-  const zipIdx = s.indexOf(zip);
-
-  const after = s.slice(zipIdx + zip.length).trim();
-  const cityMatch = after.match(/^([A-Za-zÄÖÜäöüß\- ]{2,})/);
-  if (!cityMatch) return null;
-
-  let city = normalizeSpaces(cityMatch[1]);
-  city = city.split(/\s\(|\sAEG|\sBOSCH|\sSIEMENS|\sHISENSE|\sLG|\sOLED|\sWQ|\sSN|\sKI|\sTR|\sF\d|\sRL|\sKG|\sB\b/i)[0].trim();
-  if (city.length < 2) return null;
-
-  const before = s.slice(0, zipIdx).trim();
-
-  const houseRe = /\b\d{1,4}[a-zA-Z]?\b(?!.*\b\d{1,4}[a-zA-Z]?\b)/;
-  const houseMatch = before.match(houseRe);
-  if (!houseMatch) return null;
-
-  const house = houseMatch[0];
-  const houseIdx = before.lastIndexOf(house);
-
-  let streetRaw = before.slice(0, houseIdx).trim();
-  streetRaw = streetRaw.replace(/[|[\]©]+/g, " ").replace(/\s+/g, " ").trim();
-
-  const tokens = streetRaw.split(" ").filter(Boolean);
-
-  const hasPrefix =
-    streetRaw.toLowerCase().startsWith("im ") ||
-    streetRaw.toLowerCase().startsWith("am ") ||
-    streetRaw.toLowerCase().startsWith("an der ") ||
-    streetRaw.toLowerCase().startsWith("an den ") ||
-    streetRaw.toLowerCase().startsWith("auf dem ") ||
-    streetRaw.toLowerCase().startsWith("unter den ") ||
-    streetRaw.toLowerCase().startsWith("vor den ");
-
-  const keep = hasPrefix ? Math.min(tokens.length, 9) : Math.min(tokens.length, 6);
-  const street = tokens.slice(-keep).join(" ").trim();
-
-  if (street.length < 3) return null;
-
-  return `${street} ${house} ${zip} ${city}`.trim();
-}
-
-// Extrahiert nur: "Straße Hausnr PLZ Ort"
-function extractCleanAddress(line){
-  const s = normalizeSpaces(line);
-
-  // 1) Standard-Muster: "... Straße 12 30165 Hannover"
-  // Straße kann auch "Weg", "Platz", "Allee", "Ring", "Gasse", "Damm", "Chaussee", "Ufer", "Promenade" usw. sein.
-  const re = /([A-Za-zÄÖÜäöüß.\- ]+?\s+\d+[a-zA-Z]?)\s+(\d{5})\s+([A-Za-zÄÖÜäöüß.\- ]+)/;
-  const m = s.match(re);
-  if (m) {
-    const street = normalizeSpaces(m[1]);
-    const zip = m[2];
-    const city = normalizeSpaces(m[3]).split(/\s{2,}|\s\(/)[0]; // schneidet evtl. "(WW Komfort)" ab
-    return `${street} ${zip} ${city}`.trim();
-  }
-
-  // 2) Fallback: wenn PLZ da ist, nimm Bereich um PLZ herum und versuch erneut
-  const zipMatch = s.match(/\b\d{5}\b/);
-  if (!zipMatch) return null;
-
-  const zipIdx = s.indexOf(zipMatch[0]);
-  const window = s.slice(Math.max(0, zipIdx - 80), Math.min(s.length, zipIdx + 80));
-  const m2 = window.match(re);
-  if (m2) {
-    const street = normalizeSpaces(m2[1]);
-    const zip = m2[2];
-    const city = normalizeSpaces(m2[3]).split(/\s{2,}|\s\(/)[0];
-    return `${street} ${zip} ${city}`.trim();
-  }
-
-  return null;
-}
 function detectSlot(timeRaw){
   if(!timeRaw) return 'none';
   if(timeRaw.startsWith('08')) return 'morning';
   if(timeRaw.startsWith('14')) return 'afternoon';
   return 'none';
 }
-function parseTextToStops(text){
-  const raw = String(text||'').replace(/\r/g,'');
+
+// Kern: extrahiert aus "… Name … Straße 12 30165 Hannover …" genau die Adresse
+function extractAddressAndCity(line){
+  const s = normalizeSpaces(line);
+
+  // Adresse: (Straßenname + Hausnr) (PLZ) (Ort…)
+  // Ort kann 1–3 Wörter sein, wir schneiden an typischen Stoppwörtern ab
+  const re = /([A-Za-zÄÖÜäöüß.\- ]+?\s+\d{1,4}[a-zA-Z]?)\s+(\d{5})\s+([A-Za-zÄÖÜäöüß.\- ]{2,})/;
+  const m = s.match(re);
+  if(!m) return null;
+
+  const street = normalizeSpaces(m[1]);
+  const zip = m[2];
+
+  let city = normalizeSpaces(m[3]);
+  // stoppe an Klammern/Produkten/Status/Komfort usw.
+  city = city.split(/\s\(|\sAEG|\sBOSCH|\sSIEMENS|\sHISENSE|\sLG|\sOLED|\sWQ|\sSN|\sKI|\sTR|\sRL|\sKG|\sWM|\sGQ|\sF\d|\sWW\b/i)[0].trim();
+
+  // Ort nur Buchstaben/Bindestrich/Leerzeichen am Ende behalten
+  city = city.replace(/[^A-Za-zÄÖÜäöüß\- ]/g, ' ').replace(/\s+/g,' ').trim();
+
+  if(street.length < 4 || city.length < 2) return null;
+
+  return { address: `${street} ${zip} ${city}`.trim(), match: m };
+}
+
+// Name aus dem Teil VOR der Adresse schätzen (sehr stabil in deinen Tabellen)
+function extractName(beforeAddress){
+  let s = normalizeSpaces(beforeAddress);
+
+  // Müll am Anfang weg (Tour-Reihe, Fixiert, Nummern etc.)
+  s = s.replace(/^\[?\|?\s*/,'');
+  s = s.replace(/\b\d{1,2}\/\d{1,2}\b/g,'');       // 1/15
+  s = s.replace(/\bFixiert\b/gi,'');
+  s = s.replace(/\bFiniert\b/gi,'');
+  s = s.replace(/\b\d{6,}\b/g,'');                 // lange Bestellnummern
+  s = s.replace(/[^\wÄÖÜäöüß .\-]/g,' ');
+  s = s.replace(/\s+/g,' ').trim();
+
+  // Oft steht links noch der Name doppelt → nimm die letzten 2–4 Wörter als Name,
+  // ABER wenn es eine Firma ist (GmbH, Post etc.) lassen wir mehr stehen.
+  if(!s) return '';
+
+  const firmish = /(gmbh|post|service|shop|markt|studio)/i.test(s);
+  const parts = s.split(' ').filter(Boolean);
+
+  if(firmish) return s;
+
+  // Person: letzte 2-4 Tokens
+  const take = Math.min(Math.max(2, parts.length >= 4 ? 3 : 2), 4);
+  return parts.slice(-take).join(' ');
+}
+
+function extractTimeWindow(text){
+  const m = String(text).match(/\b(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})\b/);
+  if(!m) return '';
+  return `${m[1]} - ${m[2]}`;
+}
+
+// Wir splitten nicht mehr “irgendwie”, sondern bilden **Blöcke pro Zeitfenster**
+function parseTextToRows(text){
+  const raw = String(text || '').replace(/\r/g,'');
   const timeRe = /\b\d{2}:\d{2}\s*-\s*\d{2}:\d{2}\b/g;
 
-  const times = [];
-  let m;
-  while((m = timeRe.exec(raw)) !== null){
-    times.push({ idx: m.index, raw: normalizeSpaces(m[0]) });
+  const hits = [];
+  let mm;
+  while((mm = timeRe.exec(raw)) !== null){
+    hits.push({ idx:mm.index, time: normalizeSpaces(mm[0]) });
   }
 
-  if(times.length === 0){
-    return extractGermanAddressCandidates(raw).map(a => ({ address:a, timeRaw:'', slot:'none' }));
+  // fallback: wenn OCR keine Zeiten sieht, dann über PLZ-Zeilen
+  if(hits.length === 0){
+    const lines = raw.split('\n').map(normalizeSpaces).filter(Boolean);
+    const rows = [];
+    for(const line of lines){
+      const addr = extractAddressAndCity(line);
+      if(!addr) continue;
+      const before = line.slice(0, line.indexOf(addr.match[0]));
+      const after = line.slice(line.indexOf(addr.match[0]) + addr.match[0].length);
+      rows.push({
+        name: extractName(before),
+        address: addr.address,
+        timeRaw: '',
+        slot: 'none',
+        rest: normalizeSpaces(after)
+      });
+    }
+    return dedupRows(rows);
   }
 
-  const stops = [];
-  for(let i=0;i<times.length;i++){
-    const start = Math.max(0, times[i].idx - 650);
-    const end = (i < times.length-1) ? times[i+1].idx : Math.min(raw.length, times[i].idx + 750);
+  const rows = [];
+
+  for(let i=0;i<hits.length;i++){
+    const start = Math.max(0, hits[i].idx - 900);
+    const end = (i < hits.length-1) ? hits[i+1].idx : Math.min(raw.length, hits[i].idx + 900);
     const block = raw.slice(start, end);
+    const timeRaw = hits[i].time;
 
-    const addrLines = extractGermanAddressCandidates(block);
-    if(!addrLines.length) continue;
+    // suche im Block die beste Zeile mit PLZ (meist die Adresse-Spalte)
+    const lines = block.split('\n').map(normalizeSpaces).filter(Boolean);
 
-    addrLines.sort((a,b)=>a.length - b.length);
-    const bestAddr = addrLines[0];
+    let bestLine = null;
+    let bestAddr = null;
 
-    const timeRaw = times[i].raw;
-    stops.push({ address: bestAddr, timeRaw, slot: detectSlot(timeRaw) });
+    for(const line of lines){
+      const addr = extractAddressAndCity(line);
+      if(addr){
+        // wähle die Zeile mit der "cleansten" Adresse (nicht zu lang)
+        if(!bestLine || addr.address.length < bestAddr.address.length){
+          bestLine = line;
+          bestAddr = addr;
+        }
+      }
+    }
+
+    if(!bestLine || !bestAddr) continue;
+
+    // Name & Rest aus der Zeile extrahieren
+    const addrChunk = bestAddr.match[0]; // der gefundene Teil
+    const addrPos = bestLine.indexOf(addrChunk);
+
+    const before = bestLine.slice(0, addrPos);
+    const after = bestLine.slice(addrPos + addrChunk.length);
+
+    const name = extractName(before);
+    const rest = normalizeSpaces(after)
+      .replace(timeRaw, '') // falls OCR das Zeitfenster doppelt dranhängt
+      .trim();
+
+    rows.push({
+      name,
+      address: bestAddr.address,
+      timeRaw,
+      slot: detectSlot(timeRaw),
+      rest
+    });
   }
 
+  return dedupRows(rows);
+}
+
+function dedupRows(rows){
   const seen = new Set();
-  return stops.filter(s=>{
-    const k = `${s.address}|${s.timeRaw}`;
+  return rows.filter(r=>{
+    const k = `${r.address}|${r.timeRaw}`;
     if(seen.has(k)) return false;
     seen.add(k);
     return true;
   });
 }
 
-/* ---------------- UI ---------------- */
-function renderStops(){
-  elList.innerHTML = "";
-  const useTime = !!chkTime.checked;
+/* ---------------- UI TABLE ---------------- */
+function slotIcon(slot){
+  if(slot === 'morning') return '🌅';
+  if(slot === 'afternoon') return '🌇';
+  return '•';
+}
+function slotRowClass(slot){
+  if(slot === 'morning') return 'slotMorning';
+  if(slot === 'afternoon') return 'slotAfternoon';
+  return 'slotNone';
+}
 
+function renderTable(){
+  elStopsBody.innerHTML = '';
+
+  const useTime = !!chkTime.checked;
   let show = [...orders];
+
   if(useTime){
     const m = show.filter(x=>x.slot==='morning');
     const a = show.filter(x=>x.slot==='afternoon');
@@ -296,23 +327,29 @@ function renderStops(){
     show = [...m, ...a, ...n];
   }
 
-  for(const o of show){
-    const li = document.createElement('li');
-    li.classList.add(o.slot || 'none');
-    li.textContent =
-      (o.slot==='morning' ? "🌅 " : o.slot==='afternoon' ? "🌇 " : "• ")
-      + o.address
-      + (o.timeRaw ? `  (${o.timeRaw})` : '');
-    elList.appendChild(li);
+  for(const r of show){
+    const tr = document.createElement('tr');
+    tr.classList.add(slotRowClass(r.slot));
+
+    tr.innerHTML = `
+      <td><span class="slotBadge">${slotIcon(r.slot)}</span></td>
+      <td>${escapeHtml(r.name || '')}</td>
+      <td><b>${escapeHtml(r.address || '')}</b></td>
+      <td>${escapeHtml(r.timeRaw || '')}</td>
+      <td class="muted">${escapeHtml(r.rest || '')}</td>
+    `;
+
+    elStopsBody.appendChild(tr);
   }
 }
-function resetAll(){
-  orders = [];
-  setBar(0);
-  setStatus("Bereit.");
-  setHint("");
-  elList.innerHTML = "";
-  if(elRouteBox) elRouteBox.innerHTML = "";
+
+function escapeHtml(s){
+  return String(s||'')
+    .replaceAll('&','&amp;')
+    .replaceAll('<','&lt;')
+    .replaceAll('>','&gt;')
+    .replaceAll('"','&quot;')
+    .replaceAll("'","&#039;");
 }
 
 /* ---------------- OCR RUN ---------------- */
@@ -328,7 +365,7 @@ async function runOcr(){
   setHint("");
 
   orders = [];
-  renderStops();
+  renderTable();
 
   try{
     const worker = await getWorker();
@@ -339,7 +376,7 @@ async function runOcr(){
       setStatus(`Vorbereitung ${done}/${files.length}: ${file.name || 'Bild'}`);
       setBar(Math.max(0.05, (done-1)/files.length * 0.2));
 
-      const pre = await preprocessImage(file, 2);
+      const pre = await preprocessImage(file, 3);
 
       setStatus(`OCR läuft ${done}/${files.length}: ${file.name || 'Bild'}`);
       setHint("Bitte warten…");
@@ -348,14 +385,15 @@ async function runOcr(){
       const text = (r && r.data && r.data.text) ? r.data.text : "";
 
       logLine(`--- OCR TEXT (gekürzt) ${done}/${files.length} ---`);
-      logLine(text.slice(0, 800) + (text.length > 800 ? "\n...[gekürzt]...\n" : ""));
+      logLine(text.slice(0, 1000) + (text.length > 1000 ? "\n...[gekürzt]...\n" : ""));
 
-      const stops = parseTextToStops(text);
-      logLine(`Gefundene Stopps in Bild ${done}: ${stops.length}`);
-      orders.push(...stops);
+      const rows = parseTextToRows(text);
+      logLine(`Gefundene Zeilen in Bild ${done}: ${rows.length}`);
+
+      orders.push(...rows);
 
       setBar(0.2 + (done/files.length) * 0.78);
-      renderStops();
+      renderTable();
     }
 
     setBar(1);
@@ -370,8 +408,7 @@ async function runOcr(){
   }
 }
 
-/* ---------------- ROUTE OPTIMIZATION (ORS) ---------------- */
-// Geocoding (DE)
+/* ---------------- ROUTE (ORS) ---------------- */
 async function orsGeocode(apiKey, address){
   const url = `https://api.openrouteservice.org/geocode/search?api_key=${encodeURIComponent(apiKey)}&text=${encodeURIComponent(address)}&boundary.country=DE`;
   const r = await fetch(url);
@@ -380,30 +417,19 @@ async function orsGeocode(apiKey, address){
   return j.features[0].geometry.coordinates; // [lon,lat]
 }
 
-// ORS optimization (TSP/VRP)
-async function orsOptimize(apiKey, stops, startCoord /* optional */){
-  // jobs: 1..n
-  const jobs = stops.map((s, idx) => ({
-    id: idx + 1,
-    location: s.coord, // [lon,lat]
-  }));
-
+async function orsOptimize(apiKey, stops, startCoord){
+  const jobs = stops.map((s, idx) => ({ id: idx + 1, location: s.coord }));
   const vehicle = {
     id: 1,
     profile: "driving-car",
-    start: startCoord || stops[0].coord, // falls kein Depot: Start=1. Stopp
+    start: startCoord || stops[0].coord,
     end: startCoord || stops[0].coord,
   };
 
-  const body = { jobs, vehicles: [vehicle] };
-
   const res = await fetch("https://api.openrouteservice.org/optimization", {
     method: "POST",
-    headers: {
-      "Authorization": apiKey,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(body)
+    headers: { "Authorization": apiKey, "Content-Type": "application/json" },
+    body: JSON.stringify({ jobs, vehicles: [vehicle] })
   });
 
   if(!res.ok){
@@ -414,99 +440,93 @@ async function orsOptimize(apiKey, stops, startCoord /* optional */){
 }
 
 function formatDuration(seconds){
-  const s = Math.round(seconds);
+  const s = Math.round(seconds || 0);
   const h = Math.floor(s / 3600);
   const m = Math.round((s % 3600) / 60);
   if(h <= 0) return `${m} min`;
   return `${h} h ${m} min`;
 }
 
+function buildGoogleMapsLink(startAddr, addresses){
+  if(addresses.length < 2) return null;
+  const origin = encodeURIComponent(startAddr || addresses[0]);
+  const destination = encodeURIComponent(addresses[addresses.length-1]);
+  const waypointsArr = addresses.slice(startAddr ? 0 : 1, addresses.length-1);
+  const waypoints = encodeURIComponent(waypointsArr.join("|"));
+  const url = `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${destination}&travelmode=driving` + (waypointsArr.length ? `&waypoints=${waypoints}` : "");
+  if(url.length > 1800) return null;
+  return url;
+}
+
 async function calculateRoute(){
   const apiKey = (elOrsKey.value || "").trim();
-  if(!apiKey){
-    alert("Bitte ORS API Key eintragen.");
-    return;
-  }
-  if(!orders.length){
-    alert("Keine Stopps vorhanden. Erst OCR machen.");
-    return;
-  }
+  if(!apiKey) return alert("Bitte ORS API Key eintragen.");
+  if(!orders.length) return alert("Keine Stopps vorhanden. Erst OCR machen.");
 
   setBar(0.01);
   setStatus("Geocoding startet…");
-  setHint("Adresse → Koordinaten");
-  if(elRouteBox) elRouteBox.innerHTML = "";
+  setHint("Nur Adresse wird verwendet ✅");
+  elRouteBox.innerHTML = "";
 
-  // 1) Geocode alle Stopps (immer mit sauberer Adresse!)
-const stopsWithCoord = [];
-let i = 0;
+  // Geocode
+  const stopsWithCoord = [];
+  let i = 0;
 
-for (const o of orders) {
-  i++;
-  setStatus(`Geocoding ${i}/${orders.length}`);
-  setBar(0.01 + (i/orders.length) * 0.35);
+  for(const o of orders){
+    i++;
+    setStatus(`Geocoding ${i}/${orders.length}`);
+    setBar(0.01 + (i/orders.length) * 0.35);
 
-  // ✅ ZWINGEND sauber machen
-  const clean = extractCleanAddress(o.address) || o.address;
+    const addr = o.address; // ✅ schon sauber
+    logLine(`Geocode: "${addr}"`);
 
-  logLine(`Geocode: "${clean}"`);
-
-  const coord = await orsGeocode(apiKey, clean);
-  if (!coord) {
-    logLine(`❗ Geocode nicht gefunden: ${clean}`);
-    continue;
+    const coord = await orsGeocode(apiKey, addr);
+    if(!coord){
+      logLine(`❗ Geocode nicht gefunden: ${addr}`);
+      continue;
+    }
+    stopsWithCoord.push({ ...o, coord });
   }
-
-  // ✅ wir speichern jetzt die saubere Adresse weiter
-  stopsWithCoord.push({ ...o, address: clean, coord });
-}
 
   if(stopsWithCoord.length < 2){
-    alert("Zu wenig geocodete Stopps (mind. 2).");
-    return;
+    return alert("Zu wenig geocodete Stopps (mind. 2).");
   }
 
-  // optional Depot
+  // Depot optional
   let startCoord = null;
   const startAddr = (elStartAddress.value || "").trim();
   if(startAddr){
     setStatus("Geocoding Startadresse…");
     setBar(0.40);
     startCoord = await orsGeocode(apiKey, startAddr);
-    if(!startCoord){
-      alert("Startadresse nicht gefunden. Bitte prüfen.");
-      return;
-    }
+    if(!startCoord) return alert("Startadresse nicht gefunden. Bitte prüfen.");
     logLine(`Depot gesetzt: ${startAddr}`);
   } else {
-    logLine("Keine Startadresse gesetzt → Start = erster Stopp (für Optimierung).");
+    logLine("Keine Startadresse gesetzt → Start = erster Stopp.");
   }
 
   const useTime = !!chkTime.checked;
 
-  // 2) Optimieren
-  setStatus(useTime ? "Optimierung: Vormittag & Nachmittag…" : "Optimierung: Gesamtroute…");
-  setHint("");
-
   const groups = useTime
     ? [
-        { name: "Vormittag", icon:"🌅", list: stopsWithCoord.filter(s=>s.slot==='morning') },
-        { name: "Nachmittag", icon:"🌇", list: stopsWithCoord.filter(s=>s.slot==='afternoon') },
-        { name: "Ohne Slot", icon:"•", list: stopsWithCoord.filter(s=>s.slot==='none') }
+        { name: "Vormittag", list: stopsWithCoord.filter(s=>s.slot==='morning') },
+        { name: "Nachmittag", list: stopsWithCoord.filter(s=>s.slot==='afternoon') },
+        { name: "Ohne Slot", list: stopsWithCoord.filter(s=>s.slot==='none') }
       ]
     : [
-        { name: "Gesamt", icon:"🧭", list: stopsWithCoord }
+        { name: "Gesamt", list: stopsWithCoord }
       ];
 
-  const finalOrdered = [];
+  let finalOrdered = [];
   let totalSeconds = 0;
   let totalDistanceKm = 0;
 
   for(let gi=0; gi<groups.length; gi++){
     const g = groups[gi];
-    if(g.list.length === 0) continue;
+    if(!g.list.length) continue;
+
     if(g.list.length === 1){
-      finalOrdered.push(...g.list);
+      finalOrdered.push(g.list[0]);
       continue;
     }
 
@@ -514,12 +534,9 @@ for (const o of orders) {
     setBar(0.45 + (gi/groups.length)*0.25);
 
     const opt = await orsOptimize(apiKey, g.list, startCoord);
-
-    // ORS liefert steps mit job ids in Reihenfolge
     const route = opt?.routes?.[0];
     const steps = route?.steps || [];
 
-    // Reihenfolge aus job ids
     const byId = new Map(g.list.map((s, idx)=>[idx+1, s]));
     const ordered = [];
     for(const st of steps){
@@ -529,57 +546,59 @@ for (const o of orders) {
       }
     }
 
-    // falls irgendwas nicht drin war
+    // fehlende anhängen
     const seen = new Set(ordered.map(x=>x.address+"|"+x.timeRaw));
     for(const s of g.list){
       const k = s.address+"|"+s.timeRaw;
       if(!seen.has(k)) ordered.push(s);
     }
 
-    // Summen (ORS optimization hat distance/duration in route)
     if(typeof route?.duration === "number") totalSeconds += route.duration;
     if(typeof route?.distance === "number") totalDistanceKm += route.distance / 1000;
 
     finalOrdered.push(...ordered);
   }
 
-  // 3) UI updaten
-  orders = finalOrdered.map(s => ({ address:s.address, timeRaw:s.timeRaw, slot:s.slot }));
-  renderStops();
+  // Setze Reihenfolge in orders (nur Anzeige + später)
+  orders = finalOrdered.map(s => ({
+    name: s.name,
+    address: s.address,
+    timeRaw: s.timeRaw,
+    slot: s.slot,
+    rest: s.rest
+  }));
+
+  renderTable();
+
   setBar(1);
   setStatus("Route fertig ✅");
+  setHint("");
 
   const summary = `
     <b>Stopps:</b> ${orders.length}<br>
     <b>Geschätzte Fahrzeit:</b> ${formatDuration(totalSeconds)}<br>
     <b>Geschätzte Distanz:</b> ${totalDistanceKm.toFixed(1)} km<br>
-    <b>Modus:</b> ${useTime ? "Zeitfenster berücksichtigt (🌅 dann 🌇)" : "Gesamtoptimierung (alle zusammen)"}<br>
+    <b>Modus:</b> ${useTime ? "Zeitfenster berücksichtigt (🌅 dann 🌇)" : "Gesamtoptimierung"}<br>
   `;
 
-  // Google Maps Link (kann bei sehr vielen Adressen zu lang werden, aber oft ok)
   const gm = buildGoogleMapsLink(startAddr, orders.map(o=>o.address));
-  const linkHtml = gm ? `<a href="${gm}" target="_blank" rel="noopener">Route in Google Maps öffnen</a>` : `<span class="muted">Google-Link zu lang → nutze die Reihenfolge hier in der Liste.</span>`;
+  const linkHtml = gm
+    ? `<a href="${gm}" target="_blank" rel="noopener">Route in Google Maps öffnen</a>`
+    : `<span class="muted">Google-Link zu lang → nutze die Reihenfolge in der Tabelle.</span>`;
 
   elRouteBox.innerHTML = summary + "<br>" + linkHtml;
   logLine("Optimierte Reihenfolge gesetzt ✅");
 }
 
-function buildGoogleMapsLink(startAddr, addresses){
-  // Google URL Limit kann greifen. Wir schützen: wenn zu lang -> null
-  // Format: https://www.google.com/maps/dir/?api=1&origin=...&destination=...&waypoints=...
-  if(addresses.length < 2) return null;
-
-  const origin = encodeURIComponent(startAddr || addresses[0]);
-  const destination = encodeURIComponent(addresses[addresses.length-1]);
-  const waypointsArr = addresses.slice(startAddr ? 0 : 1, addresses.length-1);
-  const waypoints = encodeURIComponent(waypointsArr.join("|"));
-
-  const url = `https://www.google.com/maps/dir/?api=1&origin=${origin}&destination=${destination}&travelmode=driving` + (waypointsArr.length ? `&waypoints=${waypoints}` : "");
-  if(url.length > 1800) return null;
-  return url;
+/* ---------------- LOG + RESET ---------------- */
+function resetAll(){
+  orders = [];
+  setBar(0);
+  setStatus("Bereit.");
+  setHint("");
+  elStopsBody.innerHTML = "";
+  elRouteBox.innerHTML = "";
 }
-
-/* ---------------- LOG BUTTONS ---------------- */
 async function copyLog(){
   try{
     await navigator.clipboard.writeText(elLog.textContent || "");
@@ -599,9 +618,9 @@ document.addEventListener('DOMContentLoaded', () => {
   elBar = document.getElementById('bar');
   elProgressText = document.getElementById('progressText');
   elHint = document.getElementById('smallHint');
-  elList = document.getElementById('addressList');
   elLog = document.getElementById('logBox');
   elRouteBox = document.getElementById('routeBox');
+  elStopsBody = document.getElementById('stopsBody');
 
   btnOcr = document.getElementById('btnOcr');
   btnRoute = document.getElementById('btnRoute');
@@ -612,21 +631,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
   elOrsKey = document.getElementById('orsKey');
   elStartAddress = document.getElementById('startAddress');
-  // ✅ Merken / Laden (localStorage)
-const LS_ORS_KEY = "tourplanner_ors_key";
-const LS_START_ADDR = "tourplanner_start_address";
 
-// Laden
-elOrsKey.value = localStorage.getItem(LS_ORS_KEY) || "";
-elStartAddress.value = localStorage.getItem(LS_START_ADDR) || "";
-
-// Speichern beim Tippen
-elOrsKey.addEventListener("input", () => {
-  localStorage.setItem(LS_ORS_KEY, elOrsKey.value.trim());
-});
-elStartAddress.addEventListener("input", () => {
-  localStorage.setItem(LS_START_ADDR, elStartAddress.value.trim());
-});
+  // ✅ Merken
+  elOrsKey.value = localStorage.getItem(LS_ORS_KEY) || "";
+  elStartAddress.value = localStorage.getItem(LS_START_ADDR) || "";
+  elOrsKey.addEventListener("input", () => localStorage.setItem(LS_ORS_KEY, elOrsKey.value.trim()));
+  elStartAddress.addEventListener("input", () => localStorage.setItem(LS_START_ADDR, elStartAddress.value.trim()));
 
   btnOcr.addEventListener('click', runOcr);
   btnRoute.addEventListener('click', calculateRoute);
@@ -634,10 +644,29 @@ elStartAddress.addEventListener("input", () => {
   btnCopyLog.addEventListener('click', copyLog);
   btnClearLog.addEventListener('click', clearLog);
 
+  // Drag & Drop für Table Rows
   if(window.Sortable){
-    new Sortable(elList, { animation: 150 });
+    new Sortable(elStopsBody, {
+      animation: 150,
+      onEnd: () => {
+        // orders neu sortieren nach DOM-Reihenfolge
+        const trs = Array.from(elStopsBody.querySelectorAll('tr'));
+        const newOrders = [];
+        for(const tr of trs){
+          const tds = tr.querySelectorAll('td');
+          const name = tds[1]?.innerText?.trim() || '';
+          const address = tds[2]?.innerText?.trim() || '';
+          const timeRaw = tds[3]?.innerText?.trim() || '';
+          const rest = tds[4]?.innerText?.trim() || '';
+          const slot = timeRaw.startsWith('08') ? 'morning' : timeRaw.startsWith('14') ? 'afternoon' : 'none';
+          newOrders.push({ name, address, timeRaw, rest, slot });
+        }
+        orders = newOrders;
+        logLine("Reihenfolge manuell geändert (Drag&Drop).");
+      }
+    });
   }
 
   logLine("App geladen ✅");
-  logLine("Für Route: ORS API Key eintragen.");
+  logLine("Bismillah – Ramadan Parser aktiv ✅ (Name | Adresse | Zeitfenster | Rest)");
 });
