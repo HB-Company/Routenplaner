@@ -75,9 +75,9 @@ async function getWorker(){
 
         // Tabellen
         await w.setParameters({
-          tessedit_pageseg_mode: 6,
-          preserve_interword_spaces: '1'
-        });
+  tessedit_pageseg_mode: 6,         // Tabellen/Blocks
+  preserve_interword_spaces: '1'
+});
 
         setStatus("OCR Worker bereit ✅");
         setBar(0.1);
@@ -135,7 +135,29 @@ async function preprocessImage(file, scale=3){ // ✅ scale 3 hilft bei Tabellen
 
   return await new Promise(res => canvas.toBlob(res, 'image/png', 1.0));
 }
+async function recognizeSmart(worker, imageBlob){
+  // 1) Versuch PSM 6
+  await worker.setParameters({ tessedit_pageseg_mode: 6, preserve_interword_spaces: '1' });
+  const r1 = await worker.recognize(imageBlob);
+  const t1 = (r1?.data?.text || '');
 
+  // Score: wie viele "x/yy" und wie viele PLZ?
+  const score1 = (t1.match(/\b\d{1,2}\s*\/\s*\d{1,2}\b/g) || []).length
+               + (t1.match(/\b\d{5}\b/g) || []).length;
+
+  // 2) Versuch PSM 4 (oft besser für Tabellenzeilen)
+  await worker.setParameters({ tessedit_pageseg_mode: 4, preserve_interword_spaces: '1' });
+  const r2 = await worker.recognize(imageBlob);
+  const t2 = (r2?.data?.text || '');
+
+  const score2 = (t2.match(/\b\d{1,2}\s*\/\s*\d{1,2}\b/g) || []).length
+               + (t2.match(/\b\d{5}\b/g) || []).length;
+
+  logLine(`OCR Score PSM6=${score1} | PSM4=${score2}`);
+
+  // Nimm das bessere Ergebnis
+  return score2 > score1 ? t2 : t1;
+}
 /* ---------------- PARSER: Name | Adresse | Zeitfenster | Rest ---------------- */
 function normalizeSpaces(s){
   return String(s||'')
@@ -153,28 +175,147 @@ function detectSlot(timeRaw){
 }
 
 // Kern: extrahiert aus "… Name … Straße 12 30165 Hannover …" genau die Adresse
-function extractAddressAndCity(line){
-  const s = normalizeSpaces(line);
+function extractAddressFromLine(line){
+  const s0 = normalizeSpaces(line);
 
-  // Adresse: (Straßenname + Hausnr) (PLZ) (Ort…)
-  // Ort kann 1–3 Wörter sein, wir schneiden an typischen Stoppwörtern ab
-  const re = /([A-Za-zÄÖÜäöüß.\- ]+?\s+\d{1,4}[a-zA-Z]?)\s+(\d{5})\s+([A-Za-zÄÖÜäöüß.\- ]{2,})/;
-  const m = s.match(re);
-  if(!m) return null;
+  const core = s0.match(/\b(\d{1,4}[a-zA-Z]?)\s+(\d{5})\s+([A-Za-zÄÖÜäöüß\- ]{2,})/);
+  if(!core) return null;
 
-  const street = normalizeSpaces(m[1]);
-  const zip = m[2];
+  const house = core[1];
+  const zip   = core[2];
 
-  let city = normalizeSpaces(m[3]);
-  // stoppe an Klammern/Produkten/Status/Komfort usw.
-  city = city.split(/\s\(|\sAEG|\sBOSCH|\sSIEMENS|\sHISENSE|\sLG|\sOLED|\sWQ|\sSN|\sKI|\sTR|\sRL|\sKG|\sWM|\sGQ|\sF\d|\sWW\b/i)[0].trim();
+  let city = normalizeSpaces(core[3]);
+  city = city.split(/\s\(|\sAEG|\sBOSCH|\sSIEMENS|\sHISENSE|\sLG|\sOLED|\sWQ|\sSN|\sKI|\sTR|\sRL|\sKG|\sWM|\sGQ|\sF\d|\sWW\b|\sFixiert\b/i)[0].trim();
+  city = city.replace(/[^A-Za-zÄÖÜäöüß\- ]/g,' ').replace(/\s+/g,' ').trim();
+  if(city.length < 2) return null;
 
-  // Ort nur Buchstaben/Bindestrich/Leerzeichen am Ende behalten
-  city = city.replace(/[^A-Za-zÄÖÜäöüß\- ]/g, ' ').replace(/\s+/g,' ').trim();
+  const coreStr = core[0];
+  const corePos = s0.indexOf(coreStr);
+  if(corePos < 0) return null;
 
-  if(street.length < 4 || city.length < 2) return null;
+  let before = normalizeSpaces(s0.slice(0, corePos))
+    .replace(/\bFixiert\b/gi,' ')
+    .replace(/\b\d{6,}\b/g,' ')
+    .replace(/[|[\]©$]+/g,' ')
+    .replace(/\s+/g,' ')
+    .trim();
 
-  return { address: `${street} ${zip} ${city}`.trim(), match: m };
+  const tokens = before.split(' ').filter(Boolean);
+
+  const streetTypeRe = /(straße|str\.|strasse|weg|ring|allee|platz|damm|gasse|chaussee|ufer|steig|kamp|brink|pfad|berg|höhe|wall|plan|bogen|hof|hain|anger)\b/i;
+  const prefixRe = /^(im|am)$/i;
+
+  // 1) "Im/Am" + X (z.B. "Im Heegholz") -> ab "Im/Am" starten
+  let start = -1;
+  for(let i=tokens.length-1;i>=0;i--){
+    if(prefixRe.test(tokens[i])) { start = i; break; }
+  }
+
+  // 2) sonst: letzte Straßentyp-Stelle als Start
+  if(start === -1){
+    for(let i=tokens.length-1;i>=0;i--){
+      if(streetTypeRe.test(tokens[i]) || streetTypeRe.test(tokens[i].toLowerCase())){
+        start = Math.max(0, i-2);
+        break;
+      }
+    }
+  }
+
+  // 3) fallback: nimm NUR die letzten 3 Tokens vor Hausnr (damit Name rausfliegt)
+  if(start === -1) start = Math.max(0, tokens.length - 3);
+
+  let street = tokens.slice(start).join(' ').trim();
+
+  // OCR Sonderfälle
+  street = street.replace(/\bM([A-ZÄÖÜ][a-zäöüß])/g, '$1');       // MNordkamp -> Nordkamp
+  street = street.replace(/^[^A-Za-zÄÖÜäöüß]+/,'').trim();        // © etc.
+
+  if(street.length < 3) return null;
+
+  const address = `${street} ${house} ${zip} ${city}`.trim();
+  const startPos = s0.indexOf(street);
+  const endPos   = corePos + coreStr.length;
+
+  return { address, startPos: startPos >= 0 ? startPos : 0, endPos };
+}
+// Hilfsfunktion: finde Startposition der Straße in der Originalzeile
+function findStreetStartIndexInLine(fullLine, street){
+  const idx = fullLine.indexOf(street);
+  return idx >= 0 ? idx : 0;
+}
+
+function extractStreetFromBefore(before){
+  let s = normalizeSpaces(before)
+    .replace(/^\[?\|?\s*/,'')
+    .replace(/\b\d{1,2}\/\d{1,2}\b/g,'')
+    .replace(/\bFixiert\b/gi,'')
+    .replace(/\b\d{6,}\b/g,'')
+    .replace(/[|[\]©]+/g,' ')
+    .replace(/\s+/g,' ')
+    .trim();
+
+  if(!s) return null;
+
+  const tokens = s.split(' ').filter(Boolean);
+
+  // Straßentypen (häufig bei dir)
+  const streetTypes = new Set([
+    "straße","str.","strasse","weg","ring","allee","platz","damm","gasse","chaussee","ufer",
+    "promenade","steig","kamp","brink","pfad","berg","höhe","wall","plan","bogen","garten",
+    "kirchhof","mühlenstraße","muehlenstraße","mühlenstr.","muehlenstr.","markt","hof","hain","anger"
+  ]);
+
+  // Präfixe wie "Im Heegholz", "Am ...", "An der ..."
+  const prefixes = [
+    ["im"], ["am"], ["an","der"], ["an","den"], ["auf","dem"], ["unter","den"], ["vor","dem"], ["vor","den"]
+  ];
+
+  // Wenn irgendwo ein Präfix vorkommt, nimm ab dort bis Ende (letztes Auftreten gewinnt)
+  let bestStart = -1;
+  const lower = tokens.map(t => t.toLowerCase());
+
+  for(const p of prefixes){
+    for(let i=0;i<=lower.length-p.length;i++){
+      let ok = true;
+      for(let k=0;k<p.length;k++){
+        if(lower[i+k] !== p[k]) { ok=false; break; }
+      }
+      if(ok) bestStart = Math.max(bestStart, i);
+    }
+  }
+
+  // Zusätzlich: letzter Straßentyp als Anker
+  let typeIdx = -1;
+  for(let i=0;i<lower.length;i++){
+    if(streetTypes.has(lower[i])) typeIdx = i;
+  }
+
+  // Wenn wir einen Straßentyp haben, dann Start so wählen,
+  // dass mindestens 1 Wort vor dem Typ mitgenommen wird (z.B. "Arno-Schmidt-Weg")
+  if(typeIdx !== -1){
+    bestStart = Math.max(bestStart, Math.max(0, typeIdx - 2));
+  }
+
+  // Falls gar nichts gefunden: nimm die letzten 4 Wörter (besser als Name drin lassen)
+  if(bestStart === -1){
+    const take = Math.min(4, tokens.length);
+    return tokens.slice(tokens.length - take).join(' ');
+  }
+
+  // Street darf nicht mit offensichtlichem Namen starten (z.B. Stefan, SAGE, ANNALENA)
+  // Wir nehmen ab bestStart, aber falls das erste Token ALLCAPS ist und das zweite auch,
+  // dann schneide weiter nach rechts (typischer Name/Unternehmen).
+  let start = bestStart;
+  while(start < tokens.length-1){
+    const a = tokens[start], b = tokens[start+1];
+    const allCapsA = /^[A-ZÄÖÜ0-9\-]+$/.test(a);
+    const allCapsB = /^[A-ZÄÖÜ0-9\-]+$/.test(b);
+    // Wenn beides allcaps und danach noch was kommt -> eher Name
+    if(allCapsA && allCapsB) start++;
+    else break;
+  }
+
+  return tokens.slice(start).join(' ');
 }
 
 // Name aus dem Teil VOR der Adresse schätzen (sehr stabil in deinen Tabellen)
@@ -213,83 +354,166 @@ function extractTimeWindow(text){
 // Wir splitten nicht mehr “irgendwie”, sondern bilden **Blöcke pro Zeitfenster**
 function parseTextToRows(text){
   const raw = String(text || '').replace(/\r/g,'');
-  const timeRe = /\b\d{2}:\d{2}\s*-\s*\d{2}:\d{2}\b/g;
 
+  // Treffer für "x/yy"
+  const idxRe = /\b(\d{1,2})\s*\/\s*(\d{1,2})\b/g;
   const hits = [];
-  let mm;
-  while((mm = timeRe.exec(raw)) !== null){
-    hits.push({ idx:mm.index, time: normalizeSpaces(mm[0]) });
+  let m;
+  while((m = idxRe.exec(raw)) !== null){
+    hits.push({ pos: m.index, tourIdx: parseInt(m[1],10), tourTotal: parseInt(m[2],10) });
   }
 
-  // fallback: wenn OCR keine Zeiten sieht, dann über PLZ-Zeilen
-  if(hits.length === 0){
+  // Wenn OCR kaum x/yy liefert -> fallback über PLZ-Linien
+  if(hits.length < 3){
     const lines = raw.split('\n').map(normalizeSpaces).filter(Boolean);
     const rows = [];
     for(const line of lines){
-      const addr = extractAddressAndCity(line);
-      if(!addr) continue;
-      const before = line.slice(0, line.indexOf(addr.match[0]));
-      const after = line.slice(line.indexOf(addr.match[0]) + addr.match[0].length);
+      const addrObj = extractAddressFromLine(line);
+      if(!addrObj) continue;
+      const timeRaw = extractTimeWindow(line);
+      const before = line.slice(0, addrObj.startPos);
+      const after = line.slice(addrObj.endPos);
+
       rows.push({
-        name: extractName(before),
-        address: addr.address,
-        timeRaw: '',
-        slot: 'none',
-        rest: normalizeSpaces(after)
+        name: cleanName(before),
+        address: addrObj.address,
+        timeRaw,
+        slot: detectSlot(timeRaw),
+        rest: cleanRest(after)
       });
     }
     return dedupRows(rows);
   }
 
+  // ✅ WICHTIG: exakt zwischen den hits schneiden (kein +/- 250 mehr!)
   const rows = [];
-
   for(let i=0;i<hits.length;i++){
-    const start = Math.max(0, hits[i].idx - 900);
-    const end = (i < hits.length-1) ? hits[i+1].idx : Math.min(raw.length, hits[i].idx + 900);
-    const block = raw.slice(start, end);
-    const timeRaw = hits[i].time;
+    const start = hits[i].pos;
+    const end = (i < hits.length-1) ? hits[i+1].pos : raw.length;
 
-    // suche im Block die beste Zeile mit PLZ (meist die Adresse-Spalte)
-    const lines = block.split('\n').map(normalizeSpaces).filter(Boolean);
+    // Eintragstext = nur dieser Kunde
+    const entry = normalizeSpaces(raw.slice(start, end));
 
-    let bestLine = null;
-    let bestAddr = null;
+    // Zeitfenster aus entry
+    const timeRaw = extractTimeWindow(entry);
 
-    for(const line of lines){
-      const addr = extractAddressAndCity(line);
-      if(addr){
-        // wähle die Zeile mit der "cleansten" Adresse (nicht zu lang)
-        if(!bestLine || addr.address.length < bestAddr.address.length){
-          bestLine = line;
-          bestAddr = addr;
-        }
-      }
-    }
+    // Adresse aus entry
+    const addrObj = extractAddressFromLine(entry);
+    if(!addrObj) continue;
 
-    if(!bestLine || !bestAddr) continue;
+    const before = entry.slice(0, addrObj.startPos);
+const name = cleanName(before);
 
-    // Name & Rest aus der Zeile extrahieren
-    const addrChunk = bestAddr.match[0]; // der gefundene Teil
-    const addrPos = bestLine.indexOf(addrChunk);
-
-    const before = bestLine.slice(0, addrPos);
-    const after = bestLine.slice(addrPos + addrChunk.length);
-
-    const name = extractName(before);
-    const rest = normalizeSpaces(after)
-      .replace(timeRaw, '') // falls OCR das Zeitfenster doppelt dranhängt
-      .trim();
+// falls name leer ist, versuche Namen aus entry zu holen (zwischen Fixiert und Straße)
+const fallbackName = name || guessNameFromEntry(entry, addrObj.address);
+    const after  = entry.slice(addrObj.endPos);
+	let addr = addrObj.address;
+addr = stripNameFromAddress(name, addr);
 
     rows.push({
-      name,
-      address: bestAddr.address,
+      name: fallbackName,
+      address: addr,
       timeRaw,
       slot: detectSlot(timeRaw),
-      rest
+      rest: cleanRest(after)
     });
   }
 
+  // optional Debug: erwartete Anzahl aus erstem hit
+  const expected = hits[0]?.tourTotal || null;
+  if(expected) logLine(`Parser: erwartet ~${expected}, gefunden ${rows.length}`);
+
   return dedupRows(rows);
+}
+function stripNameFromAddress(name, address){
+  const n = normalizeSpaces(name).toLowerCase();
+  let a = normalizeSpaces(address);
+
+  if(!n || !a) return a;
+
+  // Wenn Adresse mit dem Namen startet, abschneiden
+  const aLower = a.toLowerCase();
+  if(aLower.startsWith(n + " ")){
+    a = a.slice(n.length).trim();
+  }
+
+  // Zusätzlich: wenn Name aus 2 Wörtern besteht und beide am Anfang vorkommen
+  const parts = n.split(' ').filter(Boolean);
+  if(parts.length >= 2){
+    const first2 = parts.slice(0,2).join(' ');
+    if(aLower.startsWith(first2 + " ")){
+      a = a.slice(first2.length).trim();
+    }
+  }
+
+  // führende Sonderzeichen weg
+  a = a.replace(/^[^A-Za-zÄÖÜäöüß]+/,'').trim();
+  return a;
+}
+
+function guessNameFromEntry(entry, address){
+  // Versuch: nimm Text vor Adresse, nach "Fixiert/ID"
+  const idx = entry.indexOf(address.split(' ')[0]);
+  const head = idx > 0 ? entry.slice(0, idx) : entry;
+
+  let s = normalizeSpaces(head)
+    .replace(/\b\d{1,2}\s*\/\s*\d{1,2}\b/g,'')
+    .replace(/\bFixiert\b/gi,'')
+    .replace(/\b\d{6,}\b/g,'')
+    .replace(/[|[\]©$]+/g,' ')
+    .replace(/\s+/g,' ')
+    .trim();
+
+  const parts = s.split(' ').filter(Boolean);
+  if(parts.length === 0) return '';
+
+  // nimm die letzten 2-3 Tokens
+  const take = parts.length >= 3 ? 3 : 2;
+  return parts.slice(Math.max(0, parts.length - take)).join(' ');
+}
+function extractTimeWindow(s){
+  const m = String(s).match(/\b(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})\b/);
+  return m ? `${m[1]} - ${m[2]}` : '';
+}
+
+function cleanRest(after){
+  let s = normalizeSpaces(after);
+
+  // alle Zeitfenster raus
+  s = s.replace(/\b\d{2}:\d{2}\s*-\s*\d{2}:\d{2}\b/g, '');
+
+  // ✅ HARTER STOP: wenn OCR nächste Zeile anhängt
+  const cutPatterns = [
+    s.indexOf('[|'),
+    s.indexOf('||'),
+    s.search(/\b\d{1,2}\s*\/\s*\d{1,2}\b/), // nächster "12/15"
+  ].filter(x => x >= 0);
+
+  if(cutPatterns.length){
+    const cutAt = Math.min(...cutPatterns);
+    s = s.slice(0, cutAt);
+  }
+
+  return normalizeSpaces(s);
+}
+// Name bereinigen: wir nutzen das, was in deiner Tabelle zuverlässig ist
+function cleanName(before){
+  let s = normalizeSpaces(before);
+
+  s = s
+    .replace(/\b\d{1,2}\s*\/\s*\d{1,2}\b/g,'')
+    .replace(/\bFixiert\b/gi,'')
+    .replace(/\b\d{6,}\b/g,'')
+    .replace(/[|[\]©$]+/g,' ')
+    .replace(/\s+/g,' ')
+    .trim();
+
+  if(!s) return '';
+
+  // nimm die letzten 2-3 Wörter als Name
+  const parts = s.split(' ').filter(Boolean);
+  const take = parts.length >= 3 ? 3 : 2;
+  return parts.slice(Math.max(0, parts.length - take)).join(' ');
 }
 
 function dedupRows(rows){
@@ -381,8 +605,7 @@ async function runOcr(){
       setStatus(`OCR läuft ${done}/${files.length}: ${file.name || 'Bild'}`);
       setHint("Bitte warten…");
 
-      const r = await worker.recognize(pre);
-      const text = (r && r.data && r.data.text) ? r.data.text : "";
+      const text = await recognizeSmart(worker, pre);
 
       logLine(`--- OCR TEXT (gekürzt) ${done}/${files.length} ---`);
       logLine(text.slice(0, 1000) + (text.length > 1000 ? "\n...[gekürzt]...\n" : ""));
